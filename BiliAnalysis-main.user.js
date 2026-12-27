@@ -56,15 +56,12 @@
 
     const DEFAULT_SETTINGS = {
         buttonPositions: ['top-left', 'bottom-right'],
-        parseModes: ['local'],
-        localDomainReplaceEnabled: false,
-        localDomainReplaceValue: ''
+        parseModes: ['local']
     };
 
     const PARSE_MODES = [
         {
             id: 'cloud-jx',
-            label: '云端解析',
             buttonHtml: '云端<br>解析',
             coverLabel: '云端解析',
             supports: { video: true, live: true, music: true },
@@ -73,7 +70,6 @@
         },
         {
             id: 'cloud-ya',
-            label: '云端解析ya',
             buttonHtml: '云端<br>解析ya',
             coverLabel: '云端解析ya',
             supports: { video: true, live: true, music: true },
@@ -82,7 +78,6 @@
         },
         {
             id: 'cloud-custom',
-            label: '自定义云端',
             buttonHtml: '自定义<br>解析',
             coverLabel: '自定义解析',
             supports: { video: true, live: true, music: true },
@@ -91,7 +86,6 @@
         },
         {
             id: 'local',
-            label: '本地解析',
             buttonHtml: '本地<br>解析',
             coverLabel: '本地解析',
             supports: { video: true, live: true, music: false },
@@ -120,7 +114,6 @@
     let pendingNotifyGifLocalName = '';
     let pendingNotifyGifLocalCleared = false;
     let douyinRecommendGuardTimer = null;
-    let douyinRecommendInsertObserver = null;
     let douyinRecommendScanPending = false;
     const douyinRecommendFeedObservers = new WeakMap();
     const douyinRecommendHostObservers = new WeakMap();
@@ -178,7 +171,6 @@
         // 7. 监听抖音等 SPA 页面 URL 变化，弹窗 modal_id 出现后刷新普通解析按钮
         setupUrlChangeListener();
         setupDouyinRecommendButtonGuard();
-        setupDouyinRecommendInsertObserver();
 
         // 8. 每天自动检查一次更新（静默）
         maybeAutoCheckLatestVersion();
@@ -476,7 +468,7 @@
 
     function ensureDouyinFixedButtons() {
         if (isDouyinRecommendPage()) {
-            clearExistingButtons();
+            clearFixedButtons();
             return;
         }
         if (!isDouyinPage || createdButtons.length > 0 || !getCurrentDouyinVideoId()) return;
@@ -512,7 +504,7 @@
         douyinRecommendGuardTimer = setInterval(() => {
             if (document.hidden || !isDouyinRecommendPage()) return;
 
-            clearExistingButtons();
+            clearFixedButtons();
             addDouyinRecommendButtons(true);
         }, 4000);
     }
@@ -532,35 +524,9 @@
             douyinRecommendScanPending = false;
             if (document.hidden || !isDouyinRecommendPage()) return;
 
-            clearExistingButtons();
+            clearFixedButtons();
             addDouyinRecommendButtons(true);
         });
-    }
-
-    function hasDouyinRecommendButtonMountChange(node) {
-        if (!(node instanceof Element)) return false;
-
-        return node.matches('[data-e2e="feed-video"], [data-e2e="video-play-more"], .bili-analysis-douyin-recommend-slot') ||
-            !!node.querySelector?.('[data-e2e="feed-video"], [data-e2e="video-play-more"], .bili-analysis-douyin-recommend-slot');
-    }
-
-    function setupDouyinRecommendInsertObserver() {
-        if (!isDouyinPage || douyinRecommendInsertObserver) return;
-
-        douyinRecommendInsertObserver = new MutationObserver(mutations => {
-            if (document.hidden || !isDouyinRecommendPage()) return;
-
-            const shouldScan = mutations.some(mutation =>
-                Array.from(mutation.addedNodes).some(hasDouyinRecommendButtonMountChange) ||
-                Array.from(mutation.removedNodes).some(hasDouyinRecommendButtonMountChange)
-            );
-
-            if (!shouldScan) return;
-            processDouyinMutationNodes(mutations);
-            setTimeout(() => processDouyinMutationNodes(mutations), 200);
-        });
-
-        douyinRecommendInsertObserver.observe(document.body, { childList: true, subtree: true });
     }
 
     /**
@@ -684,11 +650,22 @@
                     domain = customDomain;
                 }
                 const parseUrl = generateParseUrl(targetUrl, domain);
+                // 云端只能确认链接已复制，普通复制与兼容复制共用同一入口。
+                const onCopied = (message) => {
+                    showToast(message, 'info');
+                    const target = new URL(targetUrl);
+                    if (target.hostname !== 'www.bilibili.com') return;
+                    const id = target.pathname.match(/^\/video\/(BV[\da-zA-Z]{10}|av\d+)(?:\/|$)/)?.[1]
+                        || target.searchParams.get('bvid');
+                    if (!/^(BV[\da-zA-Z]{10}|av\d+)$/.test(id)) return;
+                    const { bvid, page } = extractVideoInfo(id + target.search);
+                    recordVideoHistory(bvid, page);
+                };
                 copyTextWithFallback(
                     parseUrl,
-                    () => showToast('☁️ 解析成功，链接已复制到剪贴板', 'info'),
+                    () => onCopied('☁️ 解析成功，链接已复制到剪贴板'),
                     () => showToast('✗ 复制失败，请手动复制', 'error'),
-                    () => showToast('☁️ 解析成功，已使用兼容方式复制', 'info')
+                    () => onCopied('☁️ 解析成功，已使用兼容方式复制')
                 );
                 return;
             }
@@ -785,6 +762,56 @@
         return { bvid, page };
     }
 
+    // 历史相关请求只发给 B 站，禁用缓存，避免读到过期的播放进度。
+    async function historyRequest(path, body) {
+        const response = await fetch(`https://api.bilibili.com/x/${path}`, {
+            method: body ? 'POST' : 'GET', body, credentials: 'include',
+            cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000)
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        if (result.code !== 0) throw new Error(`B站接口返回 ${result.code}`);
+        return result.data;
+    }
+
+    // 同一稿件的不同分 P 共享续播位置，避免并发解析相互覆盖。
+    const pendingHistory = new Set();
+    async function recordVideoHistory(bvid, page, cid) {
+        if (!bvid || pendingHistory.has(bvid) || GM_getValue('recordVideoHistory', false) !== true) return;
+        const getCsrf = () => document.cookie.match(/(?:^|;\s*)bili_jct=([^;]+)/)?.[1];
+        const csrf = getCsrf();
+        if (!csrf) return;
+
+        pendingHistory.add(bvid);
+        try {
+            if (await historyRequest('v2/history/shadow') !== false) return;
+            // 本地解析已取得 cid，云端只在开启记录后补查分 P。
+            if (cid === undefined) {
+                const pages = await historyRequest(`player/pagelist?bvid=${bvid}`);
+                cid = pages?.[page - 1]?.cid;
+            }
+            if (!Number.isSafeInteger(cid) || cid <= 0) return;
+            const player = await historyRequest(`player/wbi/v2?bvid=${bvid}&cid=${cid}`);
+            if (!(player?.login_mid > 0) || player.bvid !== bvid || player.cid !== cid ||
+                !Number.isSafeInteger(player.aid) || player.aid <= 0) return;
+
+            // 只接受明确的无进度状态。已看完、其他分 P、字段缺失均不写入。
+            if (player.last_play_time !== 0 || player.last_play_cid !== 0) return;
+            // 播放器可能尚未同步当前页面的进度。
+            if (extractVideoInfo(window.location.href).bvid === bvid &&
+                Array.from(document.querySelectorAll('video')).some(v => !v.paused || v.currentTime > 0)) return;
+            if (csrf !== getCsrf() || GM_getValue('recordVideoHistory', false) !== true) return;
+            await historyRequest('v2/history/report', new URLSearchParams({
+                aid: player.aid, cid, progress: 0, csrf
+            }));
+        } catch (error) {
+            // 历史记录失败不影响解析和复制，也不重试写入。
+            console.debug('已跳过观看历史记录', error);
+        } finally {
+            pendingHistory.delete(bvid);
+        }
+    }
+
     /**
      * 本地解析：根据URL发起视频解析
      * @param {string} url
@@ -852,7 +879,12 @@
                     return;
                 }
                 let videoUrl = json1.data.durl[0].url;
+                if (!videoUrl) {
+                    showToast('✗ 无法获取视频链接', 'error');
+                    return;
+                }
                 videoUrl = replaceLocalDomainIfNeeded(videoUrl);
+                recordVideoHistory(bvid, page, cid);
                 copyTextWithFallback(
                     videoUrl,
                     () => showToast('✓ 解析成功，链接已复制到剪贴板', 'success'),
@@ -954,10 +986,14 @@
     /**
      * 初始化/重置固定解析按钮
      */
-    function generateFixedButtons() {
-        // 先清理可能存在的旧按钮
+    function clearFixedButtons() {
         createdButtons.forEach(btn => btn.parentNode?.removeChild(btn));
         createdButtons = [];
+    }
+
+    function generateFixedButtons() {
+        // 先清理可能存在的旧按钮
+        clearFixedButtons();
 
         // 若不是可用页面，不渲染悬浮按钮
         if (!isVideoPage && !isLivePage && !isMusicPage && !(isDouyinPage && !isDouyinRecommendPage() && !!getCurrentDouyinVideoId())) return;
@@ -1061,6 +1097,7 @@
             syncModeCardState(cb);
         });
 
+        document.getElementById('toggleRecordVideoHistory').checked = GM_getValue('recordVideoHistory', false) === true;
         const gifToggle = document.getElementById('toggleNotifyGif');
         if (gifToggle) gifToggle.checked = !!notifyGifEnabled;
         const gifUseLocalToggle = document.getElementById('toggleNotifyGifUseLocal');
@@ -1224,6 +1261,7 @@
         GM_setValue('customPositionX', customX);
         GM_setValue('customPositionY', customY);
         GM_setValue('parseModes', parseModes);
+        GM_setValue('recordVideoHistory', document.getElementById('toggleRecordVideoHistory').checked);
         GM_setValue('customApiDomain', customApiDomain);
         GM_setValue('notifyGifEnabled', notifyGifEnabled);
         GM_setValue('notifyGifCustomUrl', notifyGifCustomUrl);
@@ -2072,6 +2110,13 @@
                                     <span class="mode-tags">视频 / 直播</span>
                                 </label>
                             </div>
+                            <div class="toggle-row">
+                                <label class="toggle-item">
+                                    <input type="checkbox" id="toggleRecordVideoHistory" aria-describedby="recordHistoryTip">
+                                    <span>解析后记录观看历史</span>
+                                </label>
+                            </div>
+                            <div class="custom-url-tip" id="recordHistoryTip">本地解析成功或复制云端链接后，仅将无观看进度的视频加入 B 站历史。</div>
                             <div class="local-domain-row" id="localDomainRow">
                                 <div class="toggle-row">
                                     <label class="toggle-item">
@@ -2668,49 +2713,14 @@
         }
 
         #biliAnalysisSettingsPanel .toggle-row { display: flex; }
-        #biliAnalysisSettingsPanel .toggle-item {
-            display: flex; align-items: center; gap: 8px; cursor: pointer;
-            padding: 8px 12px; border-radius: 6px; transition: background 0.2s;
-        }
-        #biliAnalysisSettingsPanel .toggle-item:hover { background: var(--bili-analysis-panel-toggle-hover); }
-        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"] {
-            width: 18px;
-            height: 18px;
-            cursor: pointer;
-            accent-color: #00aeec;
-            border: 2px solid var(--bili-analysis-panel-input-border);
-            border-radius: 4px;
-            appearance: none;
-            -webkit-appearance: none;
-            background: var(--bili-analysis-panel-bg-stat);
-            position: relative;
-            transition: all 0.2s;
-        }
-        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:hover {
-            border-color: #00aeec;
-        }
-        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:checked {
-            background: #00aeec;
-            border-color: #00aeec;
-        }
-        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:checked::after {
-            content: '';
-            position: absolute;
-            top: 2px;
-            left: 5px;
-            width: 4px;
-            height: 8px;
-            border: solid white;
-            border-width: 0 2px 2px 0;
-            transform: rotate(45deg);
-        }
-
-        #biliAnalysisSettingsPanel .checkbox-group { display: flex; flex-direction: column; gap: 8px; }
+        #biliAnalysisSettingsPanel .toggle-item,
         #biliAnalysisSettingsPanel .checkbox-item {
             display: flex; align-items: center; gap: 8px; cursor: pointer;
             padding: 8px 12px; border-radius: 6px; transition: background 0.2s;
         }
+        #biliAnalysisSettingsPanel .toggle-item:hover,
         #biliAnalysisSettingsPanel .checkbox-item:hover { background: var(--bili-analysis-panel-toggle-hover); }
+        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"],
         #biliAnalysisSettingsPanel .checkbox-item input[type="checkbox"] {
             width: 18px;
             height: 18px;
@@ -2724,13 +2734,16 @@
             position: relative;
             transition: all 0.2s;
         }
+        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:hover,
         #biliAnalysisSettingsPanel .checkbox-item input[type="checkbox"]:hover {
             border-color: #00aeec;
         }
+        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:checked,
         #biliAnalysisSettingsPanel .checkbox-item input[type="checkbox"]:checked {
             background: #00aeec;
             border-color: #00aeec;
         }
+        #biliAnalysisSettingsPanel .toggle-item input[type="checkbox"]:checked::after,
         #biliAnalysisSettingsPanel .checkbox-item input[type="checkbox"]:checked::after {
             content: '';
             position: absolute;
@@ -2742,6 +2755,8 @@
             border-width: 0 2px 2px 0;
             transform: rotate(45deg);
         }
+
+        #biliAnalysisSettingsPanel .checkbox-group { display: flex; flex-direction: column; gap: 8px; }
         #biliAnalysisSettingsPanel .checkbox-item label { cursor: pointer; font-size: 14px; color: var(--bili-analysis-panel-fg); flex: 1; }
 
         /* 滑块位置调整区域 */
