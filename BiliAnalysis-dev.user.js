@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BiliAnalysis
 // @namespace    https://github.com/mmyo456/BiliAnalysis
-// @version      0.3.5
+// @version      0.3.6
 // @description  获取哔哩哔哩视频和直播直链的脚本。
 // @icon         https://i.ouo.chat/favicon.ico
 // @author       https://github.com/mmyo456/BiliAnalysis
@@ -774,35 +774,56 @@
         return result.data;
     }
 
+    // 续播位置属于整份稿件，刷新时必须同时保留原分 P 和该分 P 的进度。
+    function getHistoryReport(player, pages) {
+        const { last_play_time: time, last_play_cid: lastCid, cid } = player;
+        // 实测播放器以毫秒返回进度，完播为 -1000。非整秒或未知标记不回写，避免截断原进度。
+        if (!Number.isSafeInteger(time) || time < -1000 || time % 1000 !== 0 ||
+            !Number.isSafeInteger(lastCid) || lastCid < 0) return null;
+        if (lastCid === 0 && time !== 0) return null;
+
+        const part = pages.find(p => p.cid === (lastCid || cid));
+        if (!part || (part.duration > 0 && time > part.duration * 1000)) return null;
+        // 历史接口以秒计，完播对应 -1。
+        return { cid: part.cid, progress: time / 1000 };
+    }
+
     // 同一稿件的不同分 P 共享续播位置，避免并发解析相互覆盖。
     const pendingHistory = new Set();
-    async function recordVideoHistory(bvid, page, cid) {
-        if (!bvid || pendingHistory.has(bvid) || GM_getValue('recordVideoHistory', false) !== true) return;
-        const getCsrf = () => document.cookie.match(/(?:^|;\s*)bili_jct=([^;]+)/)?.[1];
+    async function recordVideoHistory(bvid, page, pages) {
+        if (!bvid || GM_getValue('recordVideoHistory', false) !== true) return;
+        const skip = reason => console.debug('已跳过观看历史记录', reason);
+        if (pendingHistory.has(bvid)) return skip('同一视频正在上报');
+        const getCsrf = () => document.cookie.match(/(?:^|\s*)bili_jct=([^;]+)/)?.[1];
         const csrf = getCsrf();
-        if (!csrf) return;
+        if (!csrf) return skip('缺少登录凭据');
 
         pendingHistory.add(bvid);
         try {
-            if (await historyRequest('v2/history/shadow') !== false) return;
-            // 本地解析已取得 cid，云端只在开启记录后补查分 P。
-            if (cid === undefined) {
-                const pages = await historyRequest(`player/pagelist?bvid=${bvid}`);
-                cid = pages?.[page - 1]?.cid;
-            }
-            if (!Number.isSafeInteger(cid) || cid <= 0) return;
+            if (await historyRequest('v2/history/shadow') !== false) return skip('历史记录已暂停或状态未知');
+            // 本地复用解析时的分 P 列表，云端只在开启记录后补查。
+            pages ??= await historyRequest(`player/pagelist?bvid=${bvid}`);
+            const cid = Array.isArray(pages) && pages[page - 1]?.cid;
+            if (!Number.isSafeInteger(cid) || cid <= 0) return skip('目标分 P 无效');
             const player = await historyRequest(`player/wbi/v2?bvid=${bvid}&cid=${cid}`);
             if (!(player?.login_mid > 0) || player.bvid !== bvid || player.cid !== cid ||
-                !Number.isSafeInteger(player.aid) || player.aid <= 0) return;
+                !Number.isSafeInteger(player.aid) || player.aid <= 0) return skip('未登录或视频信息不匹配');
 
-            // 只接受明确的无进度状态。已看完、其他分 P、字段缺失均不写入。
-            if (player.last_play_time !== 0 || player.last_play_cid !== 0) return;
-            // 播放器可能尚未同步当前页面的进度。
-            if (extractVideoInfo(window.location.href).bvid === bvid &&
-                Array.from(document.querySelectorAll('video')).some(v => !v.paused || v.currentTime > 0)) return;
-            if (csrf !== getCsrf() || GM_getValue('recordVideoHistory', false) !== true) return;
+            const report = getHistoryReport(player, pages);
+            if (!report) return skip('无法确认原分 P 或进度');
+            // 仅检查主播放器，避免页面预览视频误拦截。暂停且进度已同步时允许刷新。
+            const current = extractVideoInfo(window.location.href);
+            if (current.bvid === bvid) {
+                const videos = document.querySelectorAll('#bilibili-player video, .bpx-player-video-wrap video');
+                const synced = pages[current.page - 1]?.cid === report.cid;
+                if (Array.from(videos).some(v => !v.paused || (v.currentTime > 0 &&
+                    (!synced || (v.ended ? -1 : Math.floor(v.currentTime)) !== report.progress)))) {
+                    return skip('主播放器正在播放或进度尚未同步');
+                }
+            }
+            if (csrf !== getCsrf() || GM_getValue('recordVideoHistory', false) !== true) return skip('凭据或设置已变化');
             await historyRequest('v2/history/report', new URLSearchParams({
-                aid: player.aid, cid, progress: 0, csrf
+                aid: player.aid, ...report, csrf
             }));
         } catch (error) {
             // 历史记录失败不影响解析和复制，也不重试写入。
@@ -884,7 +905,7 @@
                     return;
                 }
                 videoUrl = replaceLocalDomainIfNeeded(videoUrl);
-                recordVideoHistory(bvid, page, cid);
+                recordVideoHistory(bvid, page, json.data);
                 copyTextWithFallback(
                     videoUrl,
                     () => showToast('✓ 解析成功，链接已复制到剪贴板', 'success'),
@@ -2116,7 +2137,7 @@
                                     <span>解析后记录观看历史</span>
                                 </label>
                             </div>
-                            <div class="custom-url-tip" id="recordHistoryTip">本地解析成功或复制云端链接后，仅将无观看进度的视频加入 B 站历史。</div>
+                            <div class="custom-url-tip" id="recordHistoryTip">本地解析成功或复制云端链接后，刷新 B 站历史并保留原分 P 和观看进度。</div>
                             <div class="local-domain-row" id="localDomainRow">
                                 <div class="toggle-row">
                                     <label class="toggle-item">
